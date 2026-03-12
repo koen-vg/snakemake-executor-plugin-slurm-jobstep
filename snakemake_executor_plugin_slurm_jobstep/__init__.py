@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from snakemake_interface_executor_plugins.executors.base import SubmittedJobInfo
 from snakemake_interface_executor_plugins.executors.real import RealExecutor
@@ -71,83 +72,31 @@ class Executor(RealExecutor):
         self.jobid = os.getenv("SLURM_JOB_ID")
         # we consider this job to be a GPU job, if a GPU has been reserved
         self.gpu_job = os.getenv("SLURM_GPUS")
+        # Thread pool for parallel srun dispatch (mirrors local executor
+        # sizing: cores + 5 headroom for I/O-bound waits).
+        try:
+            pool_size = self.workflow.cores + 5
+        except (TypeError, AttributeError):
+            pool_size = 10
+        self.pool = ThreadPoolExecutor(max_workers=pool_size)
 
-    def run_job(self, job: JobExecutorInterface):
-        # Implement here how to run a job.
-        # You can access the job's resources, etc.
-        # via the job object.
-        # After submitting the job, you have to call
-        # self.report_job_submission(job_info).
-        # with job_info being of type
-        # snakemake_interface_executor_plugins.executors.base.SubmittedJobInfo.
+    def _run_srun_job(self, job: JobExecutorInterface):
+        """Build and execute the srun call, blocking until it finishes.
 
-        jobsteps = dict()
+        Runs inside a worker thread so that multiple sub-jobs execute
+        concurrently within the same SLURM allocation.
+
+        Raises WorkflowError on non-zero exit code.
+        """
         srun_script = None
-        # TODO revisit special handling for group job levels via srun at a later stage
-        # if job.is_group():
 
-        #     def get_call(level_job, aux=""):
-        #         # we need this calculation, because of srun's greediness and
-        #         # SLURM's limits: it is not able to limit the memory if we divide the
-        #         # job per CPU by itself.
-
-        #         level_mem = level_job.resources.get("mem_mb")
-        #         if isinstance(level_mem, TBDString):
-        #             level_mem = 100
-
-        #         mem_per_cpu = max(level_mem // level_job.threads, 100)
-        #         exec_job = self.format_job_exec(level_job)
-
-        #         # Note: The '--exlusive' flag is a prevention for triggered job steps
-        #         #       within an allocation to oversubscribe within a given c-group.
-        #         #       As we are dealing only with smp software
-        #         #       the '--ntasks' is explicitly set to 1 by '-n1' per group job
-        #         #       (step).
-        #         return (
-        #             f"srun -J {job.groupid} --jobid {self.jobid}"
-        #             f" --mem-per-cpu {mem_per_cpu} -c {level_job.threads}"
-        #             f" --exclusive -n 1 {aux} {exec_job}"
-        #         )
-
-        #     for level in list(job.toposorted):
-        #         # we need to ensure order - any:
-        #         level_list = list(level)
-        #         for level_job in level_list[:-1]:
-        #             jobsteps[level_job] = subprocess.Popen(
-        #                 get_call(level_job), shell=True
-        #             )
-        #         # now: the last one
-        #         # this way, we ensure that level jobs depending on the current level
-        #         # get started
         if "mpi" in job.resources.keys():
-            # MPI job:
-            # No need to prepend `srun`, as this will happen inside of the job's shell
-            # command or script (!).
-            # The following call invokes snakemake, which in turn takes care of all
-            # auxiliary work around the actual command
-            # like remote file support, benchmark setup, error handling, etc.
-            # AND there can be stuff around the srun call within the job, like any
-            # commands which should be executed before.
             call = self.format_job_exec(job)
         else:
-            # SMP job, execute snakemake with srun, to ensure proper placing of threaded
-            # executables within the c-group
-            # The -n1 is important to avoid that srun executes the given command
-            # multiple times, depending on the relation between
-            # cpus per task and the number of CPU cores.
-
-            # as of v22.11.0, the --cpu-per-task flag is needed to ensure that
-            # the job can utilize the c-group's resources.
-            # We set the limitation accordingly, assuming the submit executor
-            # has set the resources correctly.
-
-            call = "srun -n1 --cpu-bind=q "
+            call = "srun -n1 --overlap --cpu-bind=q "
             call += f" {get_cpu_setting(job, self.gpu_job)} "
             if self.workflow.executor_settings.pass_command_as_script:
-                # format the job to execute with all the snakemake parameters
-                # into a script
                 srun_script = self.format_job_exec(job)
-                # the process will read the srun script from stdin
                 call += " sh -s"
             else:
                 call += f" {self.format_job_exec(job)}"
@@ -157,41 +106,51 @@ class Executor(RealExecutor):
         self.logger.debug(f"Job is running on host: {socket.gethostname()}")
         if srun_script is not None:
             self.logger.debug(f"The script for this job is: \n{srun_script}")
-        # this dict is to support the to be implemented feature of oversubscription in
-        # "ordinary" group jobs.
-        jobsteps[job] = subprocess.Popen(
+
+        proc = subprocess.Popen(
             call, shell=True, text=True, stdin=subprocess.PIPE
         )
         if srun_script is not None:
             try:
-                # pass the srun bash script via stdin
-                jobsteps[job].stdin.write(srun_script)
-                jobsteps[job].stdin.close()
+                proc.stdin.write(srun_script)
+                proc.stdin.close()
             except BrokenPipeError:
-                # subprocess terminated before reading stdin
                 self.logger.error(
                     f"Failed to write script to stdin for job {job}. "
                     "Subprocess may have terminated prematurely."
                 )
-                self.report_job_error(SubmittedJobInfo(job))
                 raise WorkflowError(
                     f"Job {job} failed: subprocess terminated before reading script"
                 )
 
-        job_info = SubmittedJobInfo(job)
-        self.report_job_submission(job_info)
+        ret = proc.wait()
+        if ret != 0:
+            raise WorkflowError(
+                f"Job {job} failed with exit code {ret}"
+            )
 
-        # wait until all steps are finished
-        if any(proc.wait() != 0 for proc in jobsteps.values()):
-            self.report_job_error(job_info)
+    def _callback(self, job_info, future):
+        """Handle future completion: report success or error."""
+        try:
+            exc = future.exception()
+        except Exception:
+            exc = None
+        if exc is not None:
+            self.report_job_error(job_info, msg=str(exc))
         else:
             self.report_job_success(job_info)
 
+    def run_job(self, job: JobExecutorInterface):
+        job_info = SubmittedJobInfo(job)
+        future = self.pool.submit(self._run_srun_job, job)
+        future.add_done_callback(lambda f: self._callback(job_info, f))
+        self.report_job_submission(job_info)
+
     def cancel(self):
-        pass
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
     def shutdown(self):
-        pass
+        self.pool.shutdown(wait=True)
 
     def get_python_executable(self):
         return sys.executable
